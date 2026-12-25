@@ -92,13 +92,15 @@ struct App {
     refused: u32,
     note_until: Instant,
     rec_from: Instant,
+    /// When each keycap key was last pressed, so a quick tap still lights it.
+    tapped: [Instant; 6],
     quit: bool,
 }
 
 impl App {
     fn new(audio: Audio, car: usize, volume: i32) -> Self {
-        let s = ui::Settings { car, auto: false, tc: true, demo: false, mic: 0, place: 0, bass: 1, volume, recording: None, clutch: 0.0, note: String::new() };
-        let app = App { audio, s, held: HashSet::new(), hold: 0.0, refused: 0, note_until: Instant::now(), rec_from: Instant::now(), quit: false };
+        let s = ui::Settings { car, auto: false, tc: true, demo: false, mic: 0, place: 0, bass: 1, volume, recording: None, clutch: 0.0, note: String::new(), keys: [false; 6] };
+        let app = App { audio, s, held: HashSet::new(), hold: 0.0, refused: 0, note_until: Instant::now(), rec_from: Instant::now(), tapped: [Instant::now() - Duration::from_secs(1); 6], quit: false };
         app.send_all();
         app
     }
@@ -125,6 +127,26 @@ impl App {
         let clutch = down(&[KeyCode::Char('v')]);
         self.s.clutch = clutch;
         self.sim(Cmd::Pedals { gas, brake, clutch });
+    }
+    /// Which keycap a key belongs to.
+    fn cap(k: KeyCode) -> Option<usize> {
+        use KeyCode::*;
+        match k {
+            Char('w') | Up => Some(0),
+            Char('s') | Down => Some(1),
+            Char('z') => Some(2),
+            Char('x') => Some(3),
+            Left => Some(4),
+            Right => Some(5),
+            _ => None,
+        }
+    }
+    fn lit(&self) -> [bool; 6] {
+        let mut keys = self.tapped.map(|t| t.elapsed() < Duration::from_millis(140));
+        for k in &self.held {
+            if let Some(i) = Self::cap(*k) { keys[i] = true; }
+        }
+        keys
     }
     fn take_over(&mut self) {
         if self.s.demo {
@@ -249,6 +271,7 @@ impl App {
                         } else {
                             // Windows sends a held key again and again: only the first one counts.
                             let repeat = !self.held.insert(code);
+                            if let Some(i) = Self::cap(code) { self.tapped[i] = Instant::now(); }
                             self.key(code, repeat);
                         }
                     }
@@ -270,6 +293,7 @@ impl App {
             let view = *self.audio.view.lock().unwrap_or_else(|e| e.into_inner());
             if view.st.refused > self.refused { self.note("Too fast for that gear", 2); }
             self.refused = view.st.refused;
+            self.s.keys = self.lit();
             let (cols, rows) = terminal::size()?;
             screen.draw(cols as usize, rows as usize, &view, &self.s, born.elapsed().as_millis() / 70 % 2 == 0);
             screen.flush(&mut out)?;

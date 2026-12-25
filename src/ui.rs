@@ -9,16 +9,21 @@ use crossterm::style::{Attribute, Color, Print, SetAttribute, SetBackgroundColor
 use std::io::Write;
 
 type Rgb = (u8, u8, u8);
-const DIAL: Rgb = (11, 13, 16);
-const UNLIT: Rgb = (42, 47, 54);
-const WHITE: Rgb = (243, 241, 234);
-const GREY: Rgb = (169, 175, 182);
-const RED: Rgb = (255, 75, 43);
+const BG: Rgb = (12, 14, 18);
+const TEXT: Rgb = (232, 234, 237);
+const DIM: Rgb = (126, 132, 140);
+const FAINT: Rgb = (44, 49, 56);
+const CAP: Rgb = (36, 41, 48);
+const GREEN: Rgb = (92, 214, 140);
 const AMBER: Rgb = (255, 176, 46);
+const RED: Rgb = (255, 75, 43);
+const RED_ZONE: Rgb = (72, 30, 26);
 const ACROSS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 const UPWARD: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 pub const MICS: [&str; 3] = ["Exhaust", "Engine bay", "Cabin"];
 pub const MIN: (usize, usize) = (80, 24);
+/// The keys drawn as keycaps along the bottom, in the order of `Settings::keys`.
+pub const CAPS: [(&str, &str); 6] = [("W", "gas"), ("S", "brake"), ("Z", "gear down"), ("X", "gear up"), ("←", "car"), ("→", "car")];
 
 #[derive(Clone, Copy, PartialEq)]
 struct Cell { c: char, fg: Rgb, bg: Rgb, bold: bool }
@@ -36,12 +41,14 @@ pub struct Settings {
     pub recording: Option<u64>,
     pub clutch: f64,
     pub note: String,
+    /// Which of the `CAPS` keys are down right now.
+    pub keys: [bool; 6],
 }
 
-pub struct Screen { w: usize, h: usize, x0: usize, now: Vec<Cell>, old: Vec<Cell> }
+pub struct Screen { w: usize, h: usize, x0: usize, y0: usize, now: Vec<Cell>, old: Vec<Cell> }
 
 fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
-    let m = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * t) as u8;
+    let m = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * t.clamp(0.0, 1.0)) as u8;
     (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 fn thousands(n: i64) -> String {
@@ -49,28 +56,15 @@ fn thousands(n: i64) -> String {
 }
 fn rgb(c: Rgb) -> Color { Color::Rgb { r: c.0, g: c.1, b: c.2 } }
 fn clip(s: &str, w: usize) -> String { s.chars().take(w).collect() }
-fn wrap(s: &str, w: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for word in s.split(' ') {
-        let l = lines.last_mut().unwrap();
-        if l.is_empty() {
-            l.push_str(word);
-        } else if l.chars().count() + 1 + word.chars().count() > w {
-            lines.push(word.into());
-        } else {
-            l.push(' ');
-            l.push_str(word);
-        }
-    }
-    lines
-}
+fn len(s: &str) -> usize { s.chars().count() }
 
 impl Screen {
-    pub fn new() -> Self { Screen { w: 0, h: 0, x0: 0, now: vec![], old: vec![] } }
+    pub fn new() -> Self { Screen { w: 0, h: 0, x0: 0, y0: 0, now: vec![], old: vec![] } }
 
     /// Writes text and returns the column after it.
     fn put(&mut self, x: usize, y: usize, s: &str, fg: Rgb, bg: Rgb, bold: bool) -> usize {
         let mut col = x;
+        let y = y + self.y0;
         for c in s.chars() {
             if col + self.x0 < self.w && y < self.h {
                 self.now[y * self.w + col + self.x0] = Cell { c, fg, bg, bold };
@@ -82,159 +76,205 @@ impl Screen {
     fn dot(&mut self, x: usize, y: usize, c: char, fg: Rgb, bg: Rgb) {
         self.put(x, y, c.encode_utf8(&mut [0; 4]), fg, bg, false);
     }
+    /// A bar filled to `val` (0 to 1) with eighth-cell precision.
+    fn bar(&mut self, x: usize, y: usize, w: usize, val: f64, fg: Rgb) {
+        let n = (val.clamp(0.0, 1.0) * w as f64 * 8.0).round() as usize;
+        for k in 0..w {
+            self.dot(x + k, y, ACROSS[n.saturating_sub(k * 8).min(8)], fg, FAINT);
+        }
+    }
+    /// Lays out pairs left to right, wrapping at `w`: a bold key and its dim meaning, or with `label`
+    /// a dim label and its bright value. Returns the number of lines used.
+    fn flow(&mut self, y: usize, w: usize, items: &[(String, String)], label: bool, gap: usize) -> usize {
+        let (mut x, mut line) = (0, 0);
+        for (a, b) in items {
+            let wide = len(a) + 1 + len(b);
+            if x > 0 && x + gap + wide > w {
+                (x, line) = (0, line + 1);
+            } else if x > 0 {
+                x += gap;
+            }
+            let (ac, bc) = if label { (DIM, TEXT) } else { (TEXT, DIM) };
+            x = self.put(x, y + line, a, ac, BG, !label) + 1;
+            x = self.put(x, y + line, b, bc, BG, false);
+        }
+        line + 1
+    }
+    /// A short label with a coloured background, like a warning light.
+    fn badge(&mut self, x: usize, y: usize, s: &str, c: Rgb) -> usize {
+        self.put(x, y, &format!(" {s} "), BG, c, true)
+    }
 
     pub fn draw(&mut self, cols: usize, rows: usize, v: &View, s: &Settings, blink: bool) {
         let e = &CARS[s.car];
-        let (paint, ink) = (e.paint, e.ink);
         if (cols, rows) != (self.w, self.h) {
             (self.w, self.h) = (cols, rows);
             self.old.clear();
         }
-        self.now = vec![Cell { c: ' ', fg: ink, bg: paint, bold: false }; cols * rows];
-        self.x0 = 0;
+        self.now = vec![Cell { c: ' ', fg: TEXT, bg: BG, bold: false }; cols * rows];
+        (self.x0, self.y0) = (0, 0);
         if cols < MIN.0 || rows < MIN.1 {
-            self.put(1, 0, "Make this window bigger", ink, paint, true);
-            self.put(1, 1, &format!("Needs {} x {}, now {cols} x {rows}", MIN.0, MIN.1), ink, paint, false);
+            self.put(1, 0, "Make this window bigger", TEXT, BG, true);
+            self.put(1, 1, &format!("Needs {} x {}, now {cols} x {rows}", MIN.0, MIN.1), DIM, BG, false);
             return;
         }
         let w = (cols - 4).min(116);
         self.x0 = (cols - w) / 2;
+        self.y0 = ((rows - MIN.1) / 2).min(3);
         let st = &v.st;
-        let (soft, dim) = (mix(paint, ink, 0.14), mix(paint, ink, 0.82));
 
-        // Title and cars
-        self.put(0, 0, "BMW ENGINE REVS", ink, paint, true);
-        let tag = e.src;
-        self.put(w - tag.len(), 0, tag, dim, paint, false);
-        let cw = w / 4;
+        // Title
+        let x = self.put(0, 0, "BMW ENGINE REVS", TEXT, BG, true);
+        self.put(x + 3, 0, "simulated live, no samples", DIM, BG, false);
+        if w > 44 + len(e.src) {
+            self.put(w - len(e.src), 0, e.src, DIM, BG, false);
+        }
+        self.put(0, 1, &"─".repeat(w), FAINT, BG, false);
+
+        // Cars: two numbered columns, the chosen one lit in its own paint
+        let cw = (w - 4) / 2;
+        let half = CARS.len().div_ceil(2);
         for (i, c) in CARS.iter().enumerate() {
-            let (x, y, on) = (i % 4 * cw, 1 + i / 4, i == s.car);
-            let (fg, bg) = if on { (paint, ink) } else { (ink, soft) };
-            self.put(x, y, &" ".repeat(cw - 1), fg, bg, false);
-            let n = self.put(x + 1, y, c.car, fg, bg, true);
-            if n + 1 + c.code.len() < x + cw {
-                self.put(n + 1, y, c.code, if on { fg } else { dim }, bg, false);
-            }
+            let (x, y, on) = ((i / half) * (cw + 4), 2 + i % half, i == s.car);
+            let (fg, bg, num) = if on { (e.ink, e.paint, e.ink) } else { (TEXT, BG, DIM) };
+            self.put(x, y, &" ".repeat(cw), fg, bg, false);
+            self.put(x, y, &format!("{:>3}", i + 1), num, bg, on);
+            self.put(x + 5, y, c.car, fg, bg, true);
+            self.put(x + cw - 1 - len(c.code), y, c.code, if on { fg } else { DIM }, bg, false);
         }
 
-        // The selected car
-        let n = self.put(0, 5, e.car, ink, paint, true) + 2;
-        self.put(n, 5, &clip(&format!("{}. {}", e.spec, e.paint_name), w - n), ink, paint, false);
-        for (i, l) in wrap(e.about, w).iter().take(2).enumerate() {
-            self.put(0, 6 + i, l, dim, paint, false);
+        // The chosen car
+        let y = 3 + half;
+        let x = self.put(0, y, "■", e.paint, BG, false) + 1;
+        let x = self.put(x, y, e.car, TEXT, BG, true) + 2;
+        let x = self.put(x, y, &clip(e.spec, w.saturating_sub(x)), DIM, BG, false);
+        if x + 5 + len(e.paint_name) <= w {
+            self.put(x + 2, y, &format!("·  {}", e.paint_name), DIM, BG, false);
         }
+        self.put(2, y + 1, &clip(e.about, w - 2), DIM, BG, false);
 
-        // Instrument panel
-        for y in 8..15 {
-            self.put(0, y, &" ".repeat(w), DIAL, DIAL, false);
-        }
-        let max = ((e.red + 400.0) / 1000.0).ceil() * 1000.0;
-        let (bx, bw) = (2, w - 4);
-        let at = |r: f64| bx + ((r / max * bw as f64) as usize).min(bw - 1);
-        // Warm-up lights: amber until the oil is hot, like the E46 M3 cluster. All flash at the redline.
-        let warm = e.red * (0.58 + 0.42 * ((st.oil - 20.0) / 65.0).clamp(0.0, 1.0));
-        let hot = st.run && st.rpm > e.red - 250.0;
-        let mut r = (e.red * 0.55 / 500.0).ceil() * 500.0;
-        let step = if max > 12000.0 { 2 } else { 1 };
-        while r < max {
-            let past = r >= e.red;
-            let lit = st.run && if hot { blink } else { r >= warm || past };
-            self.dot(at(r), 8, '●', if !lit { UNLIT } else if past { RED } else { AMBER }, DIAL);
-            r += 500.0 * step as f64;
-        }
-        for k in (0..=(max / 1000.0) as usize).step_by(step) {
-            let r = k as f64 * 1000.0;
-            self.put(at(r).min(bx + bw - k.to_string().len()), 9, &k.to_string(), if r >= e.red { RED } else { WHITE }, DIAL, true);
-        }
-        let n = (st.rpm / max * bw as f64 * 8.0).round() as usize;
-        for i in 0..bw {
-            let r = i as f64 / bw as f64 * max;
-            let on = if r >= e.red { RED } else if r >= e.red * 0.88 { AMBER } else { WHITE };
-            let off = if r >= e.red { (74, 28, 22) } else { UNLIT };
-            for y in 10..12 {
-                self.dot(bx + i, y, ACROSS[n.saturating_sub(i * 8).min(8)], on, off);
-            }
-        }
-        let gear = if st.gear == 0 { " N ".to_string() } else { format!(" {} ", st.gear) };
-        let x = self.put(2, 13, &gear, DIAL, WHITE, true) + 2;
-        let x = self.put(x, 13, &format!("{:>6} rpm", thousands((st.rpm / 10.0).round() as i64 * 10)), WHITE, DIAL, true) + 3;
-        let x = self.put(x, 13, &format!("{:>3.0} km/h", st.kmh), WHITE, DIAL, true) + 3;
-        let (t, c) = if st.cut {
-            (" REV LIMITER ", RED)
-        } else if st.tc {
-            (" TRACTION CONTROL ", AMBER)
-        } else if st.gear > 0 && st.rpm > e.red * 0.93 {
-            (" CHANGE UP ", AMBER)
-        } else {
-            ("", DIAL)
-        };
-        self.put(x, 13, t, DIAL, c, true);
-        self.put(2, 14, &format!("{:>3.0} kW   {:>4.0} Nm   manifold {:.2} bar   oil {:.0} °C", st.kw.max(0.0), st.net, st.map, st.oil), GREY, DIAL, false);
-
-        // Pedals
-        let pw = w / 3;
-        for (i, (name, val)) in [("Gas", st.thr), ("Brake", st.brake), ("Clutch", s.clutch)].into_iter().enumerate() {
-            let len = pw - 9;
-            self.put(i * pw, 16, name, ink, paint, true);
-            let n = (val.clamp(0.0, 1.0) * len as f64 * 8.0).round() as usize;
-            for k in 0..len {
-                self.dot(i * pw + 7 + k, 16, ACROSS[n.saturating_sub(k * 8).min(8)], ink, mix(paint, ink, 0.2));
-            }
-        }
-
-        // One full engine cycle: the cylinders firing, and the sound they make
-        let foot = rows - 5;
-        let wave = (foot - 18 - (rows > 24) as usize).clamp(1, 7);
-        self.put(0, 17, "Firing", ink, paint, true);
-        self.put(0, 18, "Sound", ink, paint, true);
-        let ww = w - 9;
+        // One engine cycle: each cylinder lights as it fires, and a trace of the sound it makes
+        let y = y + 2;
+        let bx = 12;
+        self.put(4, y, "firing", DIM, BG, false);
         for (k, d) in e.fire.iter().enumerate() {
             let since = (st.phase - d).rem_euclid(720.0);
-            let b = if st.rpm > 50.0 { (-since / 110.0).exp() } else { 0.0 };
-            let x = 7 + (d / 720.0 * ww as f64) as usize;
-            self.put(x, 17, &format!("{:^3}", e.order[k]), if b > 0.45 { paint } else { ink }, mix(soft, ink, b), true);
+            let b = if st.run && st.rpm > 50.0 { (-since / 110.0).exp() } else { 0.0 };
+            let fg = if b > 0.45 { BG } else { DIM };
+            self.put(bx + k * 4, y, &format!("{:^3}", e.order[k]), fg, mix(FAINT, GREEN, b), true);
         }
-        let top = v.trace.iter().fold(0.1f32, |a, b| a.max(b.abs()));
-        for i in 0..ww {
-            let t = (v.trace[i * 360 / ww] / top + 1.0) * 0.5;
-            let n = if st.rpm < 1.0 { 1 } else { (t * (wave * 8) as f32).round().max(1.0) as usize };
-            for r in 0..wave {
-                self.dot(7 + i, 18 + r, UPWARD[n.saturating_sub((wave - 1 - r) * 8).min(8)], ink, paint);
+        let sx = bx + e.fire.len() * 4 + 3;
+        if sx + 14 <= w {
+            let sw = w - sx - 6;
+            self.put(sx, y, "sound", DIM, BG, false);
+            let top = v.trace.iter().fold(0.1f32, |a, b| a.max(b.abs()));
+            for i in 0..sw {
+                let t = (v.trace[i * v.trace.len() / sw] / top + 1.0) * 0.5;
+                let n = if st.rpm < 1.0 { 1 } else { (t * 8.0).round().clamp(1.0, 8.0) as usize };
+                self.dot(sx + 6 + i, y, UPWARD[n], if st.run { GREEN } else { FAINT }, BG);
             }
         }
 
-        // Settings, message, keys
-        let on = |b: bool| if b { "on" } else { "off" }.to_string();
-        let mut x = 0;
-        let wide = w >= 92;
-        for (k, name, val) in [
-            ("G", "Auto", on(s.auto)), ("T", "Traction", on(s.tc)), ("B", "Bass", BASS[s.bass].into()),
-            ("C", "Mic", MICS[s.mic].into()), ("P", "Place", PLACES[s.place].into()), ("+-", "", format!("{}%", s.volume)),
-        ] {
-            let (key, text) = if wide { (format!(" {k} "), format!(" {name} {val}  ")) } else { (k.to_string(), format!(" {name} {val} ").replace("Traction", "Trac")) };
-            x = self.put(x, foot, &key, paint, ink, true);
-            x = self.put(x, foot, &text.replace("  ", " "), ink, paint, false);
+        // Rev bar with a scale under it: amber near the redline, red past it, flashing on the limiter
+        let y = y + 1;
+        let max = ((e.red + 400.0) / 1000.0).ceil() * 1000.0;
+        let bw = w - bx;
+        let hot = st.run && st.rpm > e.red - 250.0;
+        let fill = if hot && blink { RED } else if st.rpm >= e.red * 0.88 { AMBER } else { GREEN };
+        self.put(0, y, &format!("{:>6}", thousands((st.rpm / 10.0).round() as i64 * 10)), TEXT, BG, true);
+        self.put(7, y, "rpm", DIM, BG, false);
+        let n = (st.rpm / max * bw as f64 * 8.0).round() as usize;
+        for i in 0..bw {
+            let past = i as f64 / bw as f64 * max >= e.red;
+            self.dot(bx + i, y, ACROSS[n.saturating_sub(i * 8).min(8)], fill, if past { RED_ZONE } else { FAINT });
         }
-        let msg = if !s.note.is_empty() {
-            s.note.clone()
-        } else if let Some(t) = s.recording {
-            format!("Recording {}:{:02}. Press R to stop and save.", t / 60, t % 60)
+        let step = if max > 12000.0 { 2 } else { 1 };
+        for k in (0..(max / 1000.0) as usize).step_by(step) {
+            let r = k as f64 * 1000.0;
+            let at = bx + (r / max * bw as f64) as usize;
+            self.put(at, y + 1, &k.to_string(), if r >= e.red { RED } else { DIM }, BG, false);
+        }
+        self.put(bx + bw - 4, y + 1, "×1000", DIM, BG, false);
+
+        // Pedals
+        let y = y + 2;
+        let pw = w / 3;
+        for (i, (name, val)) in [("gas", st.thr), ("brake", st.brake), ("clutch", s.clutch)].into_iter().enumerate() {
+            let x = self.put(i * pw, y, name, DIM, BG, false) + 1;
+            self.bar(x.max(i * pw + 7), y, pw - 9, val, GREEN);
+        }
+
+        // Gear and numbers
+        let y = y + 1;
+        let gear = if st.gear == 0 { "N".to_string() } else { st.gear.to_string() };
+        let x = self.put(0, y, "gear", DIM, BG, false) + 1;
+        let x = self.put(x, y, &format!(" {gear} "), BG, TEXT, true) + 3;
+        let nums = [
+            (format!("{:.0}", st.kmh), "km/h"),
+            (format!("{:.0}", st.kw.max(0.0)), "kW"),
+            (format!("{:.0}", st.net), "Nm"),
+            (format!("{:.2}", st.map), "bar"),
+            (format!("{:.0}", st.oil), "°C oil"),
+        ];
+        let mut x = x;
+        for (a, b) in nums {
+            x = self.put(x, y, &a, TEXT, BG, true) + 1;
+            x = self.put(x, y, &b, DIM, BG, false) + 3;
+        }
+
+        // Settings
+        let on = |b: bool| if b { "on" } else { "off" }.to_string();
+        let set = [
+            ("gearbox".to_string(), if s.auto { "automatic" } else { "manual" }.to_string()),
+            ("traction".into(), on(s.tc)),
+            ("mic".into(), MICS[s.mic].into()),
+            ("place".into(), PLACES[s.place].into()),
+            ("bass".into(), BASS[s.bass].into()),
+            ("volume".into(), format!("{}%", s.volume)),
+        ];
+        let y = y + 1 + self.flow(y + 1, w, &set, true, 3);
+
+        // Status line and warning lights
+        let (dot, msg) = if !s.note.is_empty() {
+            (AMBER, s.note.clone())
         } else if st.crank {
-            "Cranking".into()
+            (AMBER, "cranking".into())
         } else if !st.run {
-            "Press E to start, then hold W. Or press A and watch it drive.".into()
+            (DIM, "engine off. Press E to start, or A to watch it drive.".into())
         } else if s.demo {
-            "Driving for you. Press any pedal to take over.".into()
-        } else if st.gear > 0 {
-            "Engine running".into()
-        } else if s.auto {
-            "Hold W to pull away.".into()
+            (GREEN, "driving for you. Press any pedal to take over.".into())
+        } else if st.gear == 0 && !s.auto {
+            (GREEN, "engine running. Neutral: hold W to rev, X for first gear.".into())
         } else {
-            "Neutral. Hold W to rev, or press X for first gear.".into()
+            (GREEN, "engine running".into())
         };
-        self.put(0, foot + 1, &clip(&msg, w), ink, paint, true);
-        self.put(0, foot + 3, "W ↑ gas   S ↓ brake   V clutch   Space blip   1-9 hold gas   0 let go", dim, paint, false);
-        self.put(0, foot + 4, "X/Z gear up/down   ← → car   E start/stop   A demo   R record   Q quit", dim, paint, false);
+        let x = self.put(0, y, "●", dot, BG, false) + 1;
+        let mut x = self.put(x, y, &clip(&msg, w - 24), if dot == DIM { DIM } else { dot }, BG, false) + 3;
+        if let Some(t) = s.recording {
+            x = self.badge(x, y, &format!("● REC {}:{:02}", t / 60, t % 60), if blink { RED } else { (200, 60, 40) }) + 1;
+        }
+        if st.cut {
+            self.badge(x, y, "REV LIMITER", RED);
+        } else if st.tc {
+            self.badge(x, y, "TRACTION", AMBER);
+        } else if st.gear > 0 && st.rpm > e.red * 0.93 {
+            self.badge(x, y, "CHANGE UP", AMBER);
+        }
+
+        // Keys: the ones not on a keycap, then the keycaps, lit while held
+        let help: Vec<(String, String)> = [
+            ("V", "clutch"), ("Space", "blip"), ("0-9", "hold gas"), ("E", "ignition"), ("A", "auto-drive"),
+            ("G", "gearbox"), ("T", "traction"), ("C", "mic"), ("P", "place"), ("B", "bass"),
+            ("R", "record"), ("+/-", "volume"), ("Q", "quit"),
+        ].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let foot = MIN.1 - 1;
+        self.flow(foot - 3, w, &help, false, 3);
+        let mut x = 0;
+        for (i, (k, name)) in CAPS.iter().enumerate() {
+            let (fg, bg) = if s.keys[i] { (BG, GREEN) } else { (TEXT, CAP) };
+            x = self.put(x, foot, &format!(" {k} "), fg, bg, true) + 1;
+            x = self.put(x, foot, name, if s.keys[i] { GREEN } else { DIM }, BG, false) + 3;
+        }
     }
 
     /// The picture as plain text, for tests.
@@ -290,12 +330,13 @@ mod tests {
             for (c, r) in [(20, 5), (80, 24), (120, 30), (200, 60)] {
                 let mut v = View::default();
                 v.st = crate::sim::Status { rpm: 7900.0, run: true, gear: 4, kmh: 199.0, map: 2.39, oil: 92.0, thr: 1.0, kw: 535.0, net: 1000.0, ..v.st };
-                let s = Settings { car, auto: false, tc: true, demo: false, mic: 1, place: 0, bass: 2, volume: 100, recording: None, clutch: 0.0, note: String::new() };
+                let s = Settings { car, auto: false, tc: true, demo: false, mic: 1, place: 0, bass: 2, volume: 100, recording: Some(12), clutch: 0.0, note: String::new(), keys: [true, false, false, false, false, true] };
                 let mut screen = Screen::new();
                 screen.draw(c, r, &v, &s, true);
                 let t = screen.text();
                 assert_eq!(t.contains("100%"), c >= 80, "settings row is cut off at {c} columns:\n{t}");
-                assert_eq!(t.contains("Q quit"), c >= 80);
+                assert_eq!(t.contains("Q quit"), c >= 80, "help is cut off at {c} columns:\n{t}");
+                assert_eq!(t.contains("→  car"), c >= 80, "keycaps are cut off at {c} columns:\n{t}");
                 if car == 11 && c == 80 { println!("{t}"); }
             }
         }
