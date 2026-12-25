@@ -1,0 +1,17 @@
+[package]
+name = "bmw-revs"
+version = "0.1.0"
+edition = "2021"
+description = "Rev and drive twelve BMW-engined cars in the terminal, sound simulated live"
+
+[dependencies]
+cpal = "0.15"
+crossterm = "0.28"
+
+# The sound runs in real time, so optimise even for a plain `cargo run`.
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = true
