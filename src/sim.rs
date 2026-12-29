@@ -20,7 +20,17 @@ pub enum Cmd {
     Traction(bool),
     Auto(bool),
     Demo(bool),
+    /// Drive mode: an index into `MODES`.
+    Mode(usize),
 }
+
+/// How a drive mode changes the car: throttle response, auto shift points and exhaust pops.
+pub struct Mode { pub name: &'static str, pub throttle: f64, pub shift: f64, pub pops: f64, pub loud: f64 }
+pub const MODES: [Mode; 3] = [
+    Mode { name: "Comfort", throttle: 0.07, shift: 0.8, pops: 0.35, loud: 0.82 },
+    Mode { name: "Sport", throttle: 0.028, shift: 1.0, pops: 1.0, loud: 1.0 },
+    Mode { name: "Sport+", throttle: 0.014, shift: 1.04, pops: 2.1, loud: 1.12 },
+];
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Status {
@@ -75,7 +85,7 @@ pub struct Sim {
     e: &'static Car, cap_max: f64,
     pulses: Vec<Pulse>, pipes: [Pipe; 2], peaks: [[Band; 3]; 2], intake: [Band; 2], mech: Band, blow_band: Band,
     // controls
-    gas: f64, brake: f64, clutch: f64, tc: bool, auto: bool, demo: bool, mic: usize, tc_on: bool, refused: u32,
+    gas: f64, brake: f64, clutch: f64, tc: bool, auto: bool, demo: bool, mic: usize, tc_on: bool, refused: u32, mode: usize,
     // engine and car
     w: f64, phase: f64, ni: usize, thr: f64, run: bool, crank: f64, flare: f64, fill: f64, map: f64, net: f64, boost: f64, oil: f64,
     gear: usize, v: f64, ww: f64, cl: f64, lock: bool, sh: f64, sh_to: usize, sh_dir: i32, tc_r: f64, cut_t: f64, cut: bool,
@@ -98,7 +108,7 @@ impl Sim {
             sr, dt: BLOCK as f64 / sr, pr_a: 1.0 - (-TAU * 1100.0 / sr).exp(), seed: 22222, e, cap_max: 0.0,
             pulses: vec![], pipes: [pipe(), pipe()], peaks: [[zero; 3]; 2], intake: [zero; 2],
             mech: Band::new(sr, 5200.0, 0.8), blow_band: Band::new(sr, 1900.0, 0.9),
-            gas: 0.0, brake: 0.0, clutch: 0.0, tc: true, auto: false, demo: false, mic: 0, tc_on: false, refused: 0,
+            gas: 0.0, brake: 0.0, clutch: 0.0, tc: true, auto: false, demo: false, mic: 0, tc_on: false, refused: 0, mode: 1,
             w: 0.0, phase: 0.0, ni: 0, thr: 0.0, run: false, crank: 0.0, flare: 0.0, fill: 0.0, map: 1.0, net: 0.0, boost: 0.0, oil: 20.0,
             gear: 0, v: 0.0, ww: 0.0, cl: 0.0, lock: false, sh: 0.0, sh_to: 0, sh_dir: 0, tc_r: 1.0, cut_t: 0.0, cut: false,
             over: 0.0, blip: 0.0, blow: 0.0, d_t: 0.0, d_s: 0, auto_t: 0.0, tm: 0.0, em_t: 0.0, em_p: 0.0,
@@ -186,6 +196,7 @@ impl Sim {
             Cmd::Traction(on) => self.tc = on,
             Cmd::Auto(on) => self.auto = on,
             Cmd::Demo(on) => { self.demo = on; self.d_s = 0; self.d_t = 0.0; if on { self.start(); } }
+            Cmd::Mode(m) => self.mode = m.min(MODES.len() - 1),
         }
     }
 
@@ -214,6 +225,7 @@ impl Sim {
     fn physics(&mut self) {
         let (e, dt, sr) = (self.e, self.dt, self.sr);
         let top = e.gears.len();
+        let md = &MODES[self.mode];
         self.tm += dt;
         let (mut gas, mut brk) = (self.gas, self.brake);
         let r0 = self.w * RPM;
@@ -222,7 +234,7 @@ impl Sim {
         if self.auto && !self.demo && self.run && self.sh <= 0.0 && self.gear == 0 && gas > 0.05 && self.blip <= 0.0 { self.shift(1); }
         self.auto_t -= dt;
         if (self.auto || self.demo) && self.gear > 0 && self.sh <= 0.0 && self.auto_t < 0.0 && self.clutch < 0.5 {
-            let up = e.red * (0.34 + 0.645 * (gas * 1.05).min(1.0));
+            let up = (e.red * (0.34 + 0.645 * (gas * 1.05).min(1.0)) * md.shift).min(e.red * 0.995);
             let wr = self.ww * self.ratio(self.gear) * RPM;
             if r0 > up && self.lock && self.gear < top && brk < 0.1 {
                 self.shift(1);
@@ -247,13 +259,13 @@ impl Sim {
             if self.sh_dir > 0 && self.gear > 0 { gas = 0.0; }
             if self.sh_dir < 0 && self.sh_to > 0 && self.run { gas = if r0 < self.ww * self.ratio(self.sh_to) * RPM { 0.75 } else { 0.0 }; }
             if self.sh <= 0.0 {
-                if self.sh_dir > 0 && self.gear > 0 && (self.demo || self.gas > 0.7) { self.pop_e = self.pop_e.max(0.2 + 0.6 * e.v.pop); }
+                if self.sh_dir > 0 && self.gear > 0 && (self.demo || self.gas > 0.7) { self.pop_e = self.pop_e.max((0.2 + 0.6 * e.v.pop) * md.pops.min(1.3)); }
                 self.gear = self.sh_to;
                 self.cl = 0.0;
             }
         }
         let pt = self.thr;
-        self.thr += (gas - self.thr) * (1.0 - (-dt / 0.028).exp());
+        self.thr += (gas - self.thr) * (1.0 - (-dt / md.throttle).exp());
         let thr = self.thr;
         if pt > 0.25 && thr <= 0.25 { self.over = 1.5; }
         self.over -= dt;
@@ -346,11 +358,11 @@ impl Sim {
         let jit = self.rnd() * v.jit * if self.rr < e.idle * 1.7 { 1.5 } else { 0.45 };
         let mut a = self.amp * self.pulses[k].k * (1.0 + jit);
         if self.run && self.tc_r < 0.95 && self.chance((1.0 - self.tc_r) * 0.6) { a *= 0.12; }
-        if self.run && !self.cut && self.over > 0.0 && self.thr < 0.1 && self.rr > e.idle * 2.2 && self.chance(v.pop * 0.16 * self.over) {
+        if self.run && !self.cut && self.over > 0.0 && self.thr < 0.1 && self.rr > e.idle * 2.2 && self.chance(v.pop * 0.16 * self.over * MODES[self.mode].pops) {
             self.pop_e = 0.35 + 0.55 * self.rnd().abs();
             self.pop_b = bank;
         }
-        if self.cut && self.chance(v.pop * 0.1) { self.pop_e = 0.6; self.pop_b = bank; }
+        if self.cut && self.chance(v.pop * 0.1 * MODES[self.mode].pops) { self.pop_e = 0.6; self.pop_b = bank; }
         let (ka, kd) = (self.ka.powf(late), self.kd.powf(late));
         let p = &mut self.pulses[k];
         p.amp = a;

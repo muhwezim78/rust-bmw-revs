@@ -5,6 +5,7 @@ use crate::sim::{Cmd, Sim, Status};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 pub enum Msg {
@@ -13,6 +14,14 @@ pub enum Msg {
     Place(usize),
     Bass(usize),
     Record(bool),
+    /// Speech from the assistant, mono at `rate`, played over the engine.
+    Speak(Vec<f32>, u32),
+    /// Stops the assistant mid-sentence.
+    Hush,
+    /// How loud the engine is against the voice, 0 to 1.
+    Duck(f64),
+    /// A short tone: 0 = listening, 1 = got it.
+    Chime(u8),
 }
 
 /// What the screen shows.
@@ -35,6 +44,8 @@ pub struct Audio {
     pub take: Arc<Mutex<Vec<f32>>>,
     /// Set when the speakers go away.
     pub lost: Arc<AtomicBool>,
+    /// Set while the assistant's voice is playing.
+    pub speaking: Arc<AtomicBool>,
     pub rate: u32,
     pub device: String,
 }
@@ -47,6 +58,14 @@ struct Player {
     take: Arc<Mutex<Vec<f32>>>,
     recording: bool,
     chunk: Vec<f32>,
+    rate: f64,
+    speech: VecDeque<f32>,
+    speaking: Arc<AtomicBool>,
+    duck: f64,
+    duck_now: f64,
+    /// Chime: time left, and which one.
+    chime: (f64, u8),
+    ct: f64,
 }
 
 impl Player {
@@ -58,14 +77,41 @@ impl Player {
                 Msg::Place(p) => self.fx.set_place(p),
                 Msg::Bass(b) => self.fx.bass = b,
                 Msg::Record(on) => self.recording = on,
+                Msg::Speak(v, r) => {
+                    // Simple linear resampling to the speaker rate; speech has little up top to lose.
+                    let step = r as f64 / self.rate;
+                    let n = (v.len() as f64 / step) as usize;
+                    for i in 0..n {
+                        let x = i as f64 * step;
+                        let (j, f) = (x as usize, (x.fract()) as f32);
+                        let a = v[j];
+                        let b = *v.get(j + 1).unwrap_or(&a);
+                        self.speech.push_back(a + (b - a) * f);
+                    }
+                }
+                Msg::Hush => self.speech.clear(),
+                Msg::Duck(d) => self.duck = d.clamp(0.0, 1.0),
+                Msg::Chime(k) => { self.chime = (0.26, k); self.ct = 0.0; }
             }
         }
         self.chunk.clear();
         for _ in 0..frames {
             let dry = self.sim.next();
             let (l, r) = self.fx.run(dry, self.sim.rpm(), self.sim.phase(), self.sim.load());
-            self.chunk.push(l);
-            self.chunk.push(r);
+            self.duck_now += (self.duck - self.duck_now) * 40.0 / self.rate;
+            let mut over = self.speech.pop_front().unwrap_or(0.0) * 0.9;
+            if self.chime.0 > 0.0 {
+                // Two quick rising notes for "listening", one falling for "got it".
+                let t = 0.26 - self.chime.0;
+                let f = match (self.chime.1, t < 0.12) { (0, true) => 880.0, (0, false) => 1318.5, (_, true) => 1174.7, _ => 784.0 };
+                self.ct += f / self.rate;
+                let env = ((t % 0.13) * 60.0).min(1.0) * (1.0 - (t % 0.13) / 0.13).max(0.0);
+                over += (self.ct * std::f64::consts::TAU).sin() as f32 * 0.22 * env as f32;
+                self.chime.0 -= 1.0 / self.rate;
+            }
+            let d = self.duck_now as f32;
+            self.chunk.push((l * d + over).clamp(-1.0, 1.0));
+            self.chunk.push((r * d + over).clamp(-1.0, 1.0));
         }
         if self.recording {
             if let Ok(mut t) = self.take.lock() {
@@ -73,6 +119,7 @@ impl Player {
             }
         }
         // Never wait for the screen: skip an update rather than risk a gap in the sound.
+        self.speaking.store(!self.speech.is_empty(), Ordering::Relaxed);
         if let Ok(mut v) = self.view.try_lock() {
             *v = View { st: self.sim.status(), trace: self.sim.trace };
         }
@@ -89,9 +136,11 @@ pub fn open(car: usize) -> Result<Audio, String> {
     let view = Arc::new(Mutex::new(View::default()));
     let take = Arc::new(Mutex::new(Vec::new()));
     let lost = Arc::new(AtomicBool::new(false));
+    let speaking = Arc::new(AtomicBool::new(false));
     let player = Player {
         sim: Sim::new(rate as f64, car), fx: Fx::new(rate as f64), rx,
         view: view.clone(), take: take.clone(), recording: false, chunk: Vec::with_capacity(16384),
+        rate: rate as f64, speech: VecDeque::new(), speaking: speaking.clone(), duck: 1.0, duck_now: 1.0, chime: (0.0, 0), ct: 0.0,
     };
     let format = cfg.sample_format();
     let cfg: cpal::StreamConfig = cfg.into();
@@ -103,7 +152,7 @@ pub fn open(car: usize) -> Result<Audio, String> {
     }
     .map_err(|e| format!("Cannot open {device}: {e}"))?;
     stream.play().map_err(|e| format!("Cannot start {device}: {e}"))?;
-    Ok(Audio { _stream: stream, tx, view, take, lost, rate, device })
+    Ok(Audio { _stream: stream, tx, view, take, lost, speaking, rate, device })
 }
 
 fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(

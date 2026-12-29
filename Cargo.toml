@@ -7,6 +7,8 @@ description = "Rev and drive twelve BMW-engined cars in the terminal, sound simu
 [dependencies]
 cpal = "0.15"
 crossterm = "0.28"
+serde_json = "1"
+sha2 = "0.10"
 
 # The sound runs in real time, so optimise even for a plain `cargo run`.
 [profile.dev]

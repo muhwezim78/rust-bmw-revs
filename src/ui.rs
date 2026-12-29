@@ -3,6 +3,8 @@
 use crate::audio::View;
 use crate::cars::CARS;
 use crate::fx::{BASS, PLACES};
+use crate::sim::MODES;
+use crate::voice::{State, View as VoiceView};
 use crossterm::cursor::MoveTo;
 use crossterm::queue;
 use crossterm::style::{Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor};
@@ -18,6 +20,7 @@ const GREEN: Rgb = (92, 214, 140);
 const AMBER: Rgb = (255, 176, 46);
 const RED: Rgb = (255, 75, 43);
 const RED_ZONE: Rgb = (72, 30, 26);
+const BLUE: Rgb = (90, 170, 255);
 const ACROSS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 const UPWARD: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 pub const MICS: [&str; 3] = ["Exhaust", "Engine bay", "Cabin"];
@@ -43,6 +46,13 @@ pub struct Settings {
     pub note: String,
     /// Which of the `CAPS` keys are down right now.
     pub keys: [bool; 6],
+    /// Drive mode, an index into `MODES`.
+    pub mode: usize,
+    /// What the car is doing by itself (cruise, launch...), if anything.
+    pub task: String,
+    pub voice: Option<VoiceView>,
+    /// Words being typed to the car after pressing /.
+    pub typing: Option<String>,
 }
 
 pub struct Screen { w: usize, h: usize, x0: usize, y0: usize, now: Vec<Cell>, old: Vec<Cell> }
@@ -225,6 +235,7 @@ impl Screen {
         // Settings
         let on = |b: bool| if b { "on" } else { "off" }.to_string();
         let set = [
+            ("mode".to_string(), MODES[s.mode].name.to_string()),
             ("gearbox".to_string(), if s.auto { "automatic" } else { "manual" }.to_string()),
             ("traction".into(), on(s.tc)),
             ("mic".into(), MICS[s.mic].into()),
@@ -253,6 +264,9 @@ impl Screen {
         if let Some(t) = s.recording {
             x = self.badge(x, y, &format!("● REC {}:{:02}", t / 60, t % 60), if blink { RED } else { (200, 60, 40) }) + 1;
         }
+        if !s.task.is_empty() {
+            x = self.badge(x, y, &s.task.to_uppercase(), BLUE) + 1;
+        }
         if st.cut {
             self.badge(x, y, "REV LIMITER", RED);
         } else if st.tc {
@@ -265,9 +279,18 @@ impl Screen {
         let help: Vec<(String, String)> = [
             ("V", "clutch"), ("Space", "blip"), ("0-9", "hold gas"), ("E", "ignition"), ("A", "auto-drive"),
             ("G", "gearbox"), ("T", "traction"), ("C", "mic"), ("P", "place"), ("B", "bass"),
-            ("R", "record"), ("+/-", "volume"), ("Q", "quit"),
+            ("R", "record"), ("M", "mode"), ("Tab", "talk"), ("/", "type"), ("+/-", "volume"), ("Q", "quit"),
         ].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let foot = MIN.1 - 1;
+        if let Some(t) = &s.typing {
+            let x = self.put(0, y + 1, " TYPE ", BG, AMBER, true) + 1;
+            let shown = if len(t) + 1 > w - x - 30 { t.chars().skip(len(t) + 31 - (w - x)).collect() } else { t.clone() };
+            let x = self.put(x, y + 1, &shown, TEXT, BG, false);
+            self.put(x, y + 1, if blink { "█" } else { " " }, TEXT, BG, false);
+            self.put(w - 26, y + 1, "Enter to send, Esc to stop", DIM, BG, false);
+        } else if let Some(vv) = &s.voice {
+            self.voice_line(y + 1, w, vv, blink);
+        }
         self.flow(foot - 3, w, &help, false, 3);
         let mut x = 0;
         for (i, (k, name)) in CAPS.iter().enumerate() {
@@ -275,6 +298,41 @@ impl Screen {
             x = self.put(x, foot, &format!(" {k} "), fg, bg, true) + 1;
             x = self.put(x, foot, name, if s.keys[i] { GREEN } else { DIM }, BG, false) + 3;
         }
+    }
+
+    /// The assistant: what it is doing, what it heard and what it said.
+    fn voice_line(&mut self, y: usize, w: usize, v: &VoiceView, blink: bool) {
+        let (label, c) = match v.state {
+            State::Off => ("VOICE OFF", FAINT),
+            State::Starting => ("VOICE", DIM),
+            State::Idle if !v.mic => ("TYPE /", CAP),
+            State::Idle => ("HEY BMW", CAP),
+            State::Listening => ("LISTENING", if blink || v.follow { GREEN } else { (60, 150, 100) }),
+            State::Hearing => ("HEARING", GREEN),
+            State::Thinking => ("THINKING", AMBER),
+            State::Speaking => ("SPEAKING", BLUE),
+        };
+        let fg = if matches!(v.state, State::Idle | State::Off | State::Starting) { TEXT } else { BG };
+        let mut x = self.put(0, y, &format!(" {label} "), fg, c, true) + 1;
+        if matches!(v.state, State::Hearing | State::Listening) {
+            self.bar(x, y, 6, v.level as f64, GREEN);
+            x += 7;
+        }
+        let right = if v.note.is_empty() { String::new() } else { clip(&v.note, (w.saturating_sub(x) / 3).max(12)) };
+        let room = w.saturating_sub(x + len(&right) + 2);
+        let talk = if v.heard.is_empty() && v.said.is_empty() {
+            if v.mic { "say \"Hey BMW\" or press Tab, then talk. / to type".to_string() } else { "press / to type to the car".to_string() }
+        } else {
+            let mut t = String::new();
+            if !v.heard.is_empty() { t += &format!("you: {}", v.heard); }
+            if !v.said.is_empty() { if !t.is_empty() { t += "  ·  "; } t += &format!("car: {}", v.said); }
+            t
+        };
+        // Show the end of long text: the newest words matter most.
+        let n = len(&talk);
+        let shown: String = if n > room { "…".to_string() + &talk.chars().skip(n + 1 - room.max(1)).collect::<String>() } else { talk };
+        self.put(x, y, &shown, if v.state == State::Idle { DIM } else { TEXT }, BG, false);
+        if !right.is_empty() { self.put(w - len(&right), y, &right, DIM, BG, false); }
     }
 
     /// The picture as plain text, for tests.
@@ -330,13 +388,15 @@ mod tests {
             for (c, r) in [(20, 5), (80, 24), (120, 30), (200, 60)] {
                 let mut v = View::default();
                 v.st = crate::sim::Status { rpm: 7900.0, run: true, gear: 4, kmh: 199.0, map: 2.39, oil: 92.0, thr: 1.0, kw: 535.0, net: 1000.0, ..v.st };
-                let s = Settings { car, auto: false, tc: true, demo: false, mic: 1, place: 0, bass: 2, volume: 100, recording: Some(12), clutch: 0.0, note: String::new(), keys: [true, false, false, false, false, true] };
+                let voice = Some(VoiceView { state: State::Speaking, heard: "sport plus and launch control".into(), said: "Sport plus. Launch control ready.".into(), note: "downloading Llama 3.2 3B model 41% of 2.3 GB".into(), ..Default::default() });
+                let s = Settings { car, auto: false, tc: true, demo: false, mic: 1, place: 0, bass: 2, volume: 100, recording: Some(12), clutch: 0.0, note: String::new(), keys: [true, false, false, false, false, true], mode: 2, task: "cruise 80 km/h".into(), voice, typing: None };
                 let mut screen = Screen::new();
                 screen.draw(c, r, &v, &s, true);
                 let t = screen.text();
                 assert_eq!(t.contains("100%"), c >= 80, "settings row is cut off at {c} columns:\n{t}");
                 assert_eq!(t.contains("Q quit"), c >= 80, "help is cut off at {c} columns:\n{t}");
                 assert_eq!(t.contains("→  car"), c >= 80, "keycaps are cut off at {c} columns:\n{t}");
+                assert_eq!(t.contains("SPEAKING"), c >= 80, "voice line is missing at {c} columns:\n{t}");
                 if car == 11 && c == 80 { println!("{t}"); }
             }
         }

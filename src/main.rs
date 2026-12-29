@@ -1,14 +1,16 @@
+mod assist;
 mod audio;
 mod cars;
 mod fx;
 mod sim;
 mod ui;
+mod voice;
 
 use audio::{Audio, Msg};
 use cars::CARS;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, execute, style::ResetColor, terminal};
-use sim::{Cmd, Sim};
+use sim::{Cmd, Sim, MODES};
 use std::collections::HashSet;
 use std::io::{stdout, BufWriter};
 use std::path::{Path, PathBuf};
@@ -21,7 +23,13 @@ const HELP: &str = "BMW Engine Revs: rev and drive twelve BMW-engined cars in th
   cargo run --release -- --car G90            start with a car (E30 E46 E92 E60 G80 G82 G90 McLaren 850CSi M760Li LMR Williams)
   cargo run --release -- --volume 50          start at 50% volume
   cargo run --release -- --render G90 a.wav   save a 34 second drive as a sound file
-  cargo run --release -- --check              test the speakers without making noise";
+  cargo run --release -- --check              test the speakers without making noise
+  cargo run --release -- --get-voice          download the voice assistant now (about 2.3 GB, Windows)
+  cargo run --release -- --no-voice           start without the voice assistant
+
+Voice: say \"Hey BMW\" (or press Tab), then talk: \"sport mode\", \"cruise at eighty\", \"launch control\",
+\"switch to the McLaren\", \"how fast am I going?\", or ask anything. The first run downloads the
+speech models in the background; basic commands work while it does.";
 
 fn main() {
     if let Err(e) = start() {
@@ -40,6 +48,7 @@ fn find(name: &str) -> Result<usize, String> {
 fn start() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut car, mut volume, mut only_check, mut i) = (1, 80, false, 0);
+    let mut use_voice = std::env::var("BMW_VOICE").map_or(true, |v| v != "off" && v != "0");
     while i < args.len() {
         let next = args.get(i + 1).ok_or(format!("{} needs a value\n\n{HELP}", args[i]));
         match args[i].as_str() {
@@ -52,6 +61,10 @@ fn start() -> Result<(), String> {
                 i += 1;
             }
             "--check" => only_check = true,
+            "--no-voice" => use_voice = false,
+            "--get-voice" => return voice::assets::fetch_now(),
+            "--voice-check" => return voice::check(),
+            "--try" => return try_voice(car, &args[i + 1..]),
             a @ ("--render" | "--render-raw") => {
                 let file = args.get(i + 2).ok_or("Give a file name, like drive.wav")?;
                 return render(find(next?)?, Path::new(file), a == "--render-raw");
@@ -73,7 +86,7 @@ fn start() -> Result<(), String> {
     }));
     terminal::enable_raw_mode().map_err(|e| format!("This needs a real terminal window: {e}"))?;
     let done = execute!(stdout(), terminal::EnterAlternateScreen, cursor::Hide, terminal::SetTitle("BMW Engine Revs"))
-        .and_then(|_| App::new(audio, car, volume).run());
+        .and_then(|_| App::new(audio, car, volume, use_voice.then(voice::start)).run());
     restore();
     done.map_err(|e| e.to_string())
 }
@@ -95,18 +108,39 @@ struct App {
     /// When each keycap key was last pressed, so a quick tap still lights it.
     tapped: [Instant; 6],
     quit: bool,
+    /// Voice-driven pedals, added to the keys.
+    vbrake: f64,
+    vclutch: f64,
+    task: Option<assist::Task>,
+    voice: Option<voice::Voice>,
+    /// Cars offered after "which one?".
+    which: Option<Vec<usize>>,
+    /// Rotates through ways of saying things.
+    turn: usize,
+    duck: f64,
+    /// For `--try`: seconds of speech made, which is counted instead of played.
+    silent: Option<f64>,
 }
 
 impl App {
-    fn new(audio: Audio, car: usize, volume: i32) -> Self {
-        let s = ui::Settings { car, auto: false, tc: true, demo: false, mic: 0, place: 0, bass: 1, volume, recording: None, clutch: 0.0, note: String::new(), keys: [false; 6] };
-        let app = App { audio, s, held: HashSet::new(), hold: 0.0, refused: 0, note_until: Instant::now(), rec_from: Instant::now(), tapped: [Instant::now() - Duration::from_secs(1); 6], quit: false };
+    fn new(audio: Audio, car: usize, volume: i32, voice: Option<voice::Voice>) -> Self {
+        let s = ui::Settings {
+            car, auto: false, tc: true, demo: false, mic: 0, place: 0, bass: 1, volume, recording: None, clutch: 0.0, note: String::new(), keys: [false; 6],
+            mode: 0, task: String::new(), voice: None, typing: None,
+        };
+        let mut app = App {
+            audio, s, held: HashSet::new(), hold: 0.0, refused: 0, note_until: Instant::now(), rec_from: Instant::now(),
+            tapped: [Instant::now() - Duration::from_secs(1); 6], quit: false,
+            vbrake: 0.0, vclutch: 0.0, task: None, voice, which: None, turn: 0, duck: 1.0, silent: None,
+        };
         app.send_all();
         app
     }
     fn send(&self, m: Msg) { let _ = self.audio.tx.send(m); }
     fn sim(&self, c: Cmd) { self.send(Msg::Sim(c)); }
-    fn send_all(&self) {
+    fn send_all(&mut self) {
+        self.duck = 1.0;
+        self.sim(Cmd::Mode(self.s.mode));
         self.send(Msg::Volume(self.gain()));
         self.send(Msg::Place(self.s.place));
         self.send(Msg::Bass(self.s.bass));
@@ -114,7 +148,7 @@ impl App {
         self.sim(Cmd::Traction(self.s.tc));
         self.sim(Cmd::Auto(self.s.auto));
     }
-    fn gain(&self) -> f64 { (self.s.volume as f64 / 100.0).powf(1.5) }
+    fn gain(&self) -> f64 { (self.s.volume as f64 / 100.0).powf(1.5) * MODES[self.s.mode].loud }
     fn note(&mut self, t: impl Into<String>, secs: u64) {
         self.s.note = t.into();
         self.note_until = Instant::now() + Duration::from_secs(secs);
@@ -123,8 +157,8 @@ impl App {
     fn pedals(&mut self) {
         let down = |ks: &[KeyCode]| if ks.iter().any(|k| self.held.contains(k)) { 1.0 } else { 0.0 };
         let gas = f64::max(down(&[KeyCode::Char('w'), KeyCode::Up]), self.hold);
-        let brake = down(&[KeyCode::Char('s'), KeyCode::Down]);
-        let clutch = down(&[KeyCode::Char('v')]);
+        let brake = f64::max(down(&[KeyCode::Char('s'), KeyCode::Down]), self.vbrake);
+        let clutch = f64::max(down(&[KeyCode::Char('v')]), self.vclutch);
         self.s.clutch = clutch;
         self.sim(Cmd::Pedals { gas, brake, clutch });
     }
@@ -149,6 +183,7 @@ impl App {
         keys
     }
     fn take_over(&mut self) {
+        if self.task.is_some() { self.end_task(); }
         if self.s.demo {
             self.s.demo = false;
             self.sim(Cmd::Demo(false));
@@ -163,6 +198,7 @@ impl App {
                 self.send(Msg::Volume(self.gain()));
             }
             _ if repeat => {}
+            Char('w') | Up if matches!(self.task, Some(assist::Task::Launch { go: None, .. })) => { self.act(voice::brain::Act::Go); }
             Char('w') | Up => {
                 self.take_over();
                 self.hold = 0.0;
@@ -225,7 +261,31 @@ impl App {
                 self.sim(Cmd::Car(self.s.car));
             }
             Char('r') => self.record(),
+            Char('m') => {
+                let m = (self.s.mode + 1) % MODES.len();
+                self.set_mode(m);
+            }
+            Tab => if let Some(v) = &self.voice { v.wake(); },
             Char('q') | Esc => self.quit = true,
+            _ => {}
+        }
+    }
+
+    /// A key while typing to the car.
+    fn type_key(&mut self, k: KeyCode) {
+        let Some(t) = &mut self.s.typing else { return };
+        match k {
+            KeyCode::Enter => {
+                let text = std::mem::take(t);
+                self.s.typing = None;
+                if !text.trim().is_empty() {
+                    if let Some(v) = &self.voice { v.typed(&text); }
+                    self.heard(&text);
+                }
+            }
+            KeyCode::Esc => self.s.typing = None,
+            KeyCode::Backspace => { t.pop(); }
+            KeyCode::Char(c) if t.chars().count() < 200 => t.push(c),
             _ => {}
         }
     }
@@ -268,6 +328,14 @@ impl App {
                             if self.held.remove(&code) { self.pedals(); }
                         } else if k.modifiers.contains(KeyModifiers::CONTROL) {
                             self.quit |= code == KeyCode::Char('c');
+                        } else if self.s.typing.is_some() {
+                            // Typing to the car: keys are letters now, not pedals.
+                            let c = if let KeyCode::Char(c) = k.code { KeyCode::Char(c) } else { code };
+                            self.type_key(c);
+                        } else if code == KeyCode::Char('/') {
+                            self.s.typing = Some(String::new());
+                            self.held.clear();
+                            self.pedals();
                         } else {
                             // Windows sends a held key again and again: only the first one counts.
                             let repeat = !self.held.insert(code);
@@ -284,6 +352,9 @@ impl App {
                 }
             }
             if self.audio.lost.load(Ordering::Relaxed) { self.reopen(); }
+            self.voice_tick();
+            let st = self.audio.view.lock().map(|v| v.st).unwrap_or_default();
+            self.task_tick(&st);
             if Instant::now() > self.note_until { self.s.note.clear(); }
             if self.s.recording.is_some() {
                 let t = self.rec_from.elapsed().as_secs();
@@ -319,6 +390,47 @@ impl App {
             }
         }
     }
+}
+
+/// `--try "sport mode" "launch control" ...`: talks to the car without a microphone or screen, silently,
+/// and prints what it did and said.
+fn try_voice(car: usize, lines: &[String]) -> Result<(), String> {
+    let audio = audio::open(car)?;
+    let mut app = App::new(audio, car, 0, Some(voice::start()));
+    app.silent = Some(0.0);
+    let t = Instant::now();
+    print!("Waiting for the language model...");
+    while t.elapsed() < Duration::from_secs(300) {
+        app.voice_tick();
+        if app.s.voice.as_ref().is_some_and(|v| v.llm) { break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!(" ready after {:.0} s ({})", t.elapsed().as_secs_f64(), app.s.voice.as_ref().map(|v| v.note.clone()).unwrap_or_default());
+    for line in lines {
+        println!("\nDriver: {line}");
+        let t = Instant::now();
+        app.silent = Some(0.0);
+        if let Some(v) = &app.voice { v.typed(line); }
+        app.heard(line);
+        let mut quiet_since = Instant::now();
+        while t.elapsed() < Duration::from_secs(40) {
+            app.voice_tick();
+            let st = app.audio.view.lock().map(|v| v.st).unwrap_or_default();
+            app.task_tick(&st);
+            let busy = app.task.is_some() || app.s.voice.as_ref().is_some_and(|v| matches!(v.state, voice::State::Thinking | voice::State::Speaking));
+            if busy { quiet_since = Instant::now(); }
+            if quiet_since.elapsed() > Duration::from_millis(1500) { break; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let st = app.audio.view.lock().map(|v| v.st).unwrap_or_default();
+        let v = app.s.voice.clone().unwrap_or_default();
+        println!("Car:    {}", v.said);
+        if std::env::var_os("BMW_DEBUG").is_some() { println!("        note: {} / state {:?}", v.note, v.state); }
+        println!("        [{:.1} s of speech; {} {} mode, {}, gear {}, {:.0} km/h, {:.0} rpm{}]",
+            app.silent.unwrap_or(0.0), CARS[app.s.car].car, MODES[app.s.mode].name, if st.run { "running" } else { "off" }, st.gear, st.kmh, st.rpm,
+            if app.task.is_some() { ", still busy" } else { "" });
+    }
+    Ok(())
 }
 
 /// Opens the speakers at zero volume, revs the engine and reports what happened.
