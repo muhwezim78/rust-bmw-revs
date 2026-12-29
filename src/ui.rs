@@ -53,6 +53,8 @@ pub struct Settings {
     pub voice: Option<VoiceView>,
     /// Words being typed to the car after pressing /.
     pub typing: Option<String>,
+    /// Your best 0-100 km/h in this car, in seconds.
+    pub best: Option<f64>,
 }
 
 pub struct Screen { w: usize, h: usize, x0: usize, y0: usize, now: Vec<Cell>, old: Vec<Cell> }
@@ -234,7 +236,7 @@ impl Screen {
 
         // Settings
         let on = |b: bool| if b { "on" } else { "off" }.to_string();
-        let set = [
+        let mut set = vec![
             ("mode".to_string(), MODES[s.mode].name.to_string()),
             ("gearbox".to_string(), if s.auto { "automatic" } else { "manual" }.to_string()),
             ("traction".into(), on(s.tc)),
@@ -243,6 +245,7 @@ impl Screen {
             ("bass".into(), BASS[s.bass].into()),
             ("volume".into(), format!("{}%", s.volume)),
         ];
+        if let Some(b) = s.best { set.push(("best 0-100".into(), format!("{b:.1} s"))); }
         let y = y + 1 + self.flow(y + 1, w, &set, true, 3);
 
         // Status line and warning lights
@@ -389,7 +392,7 @@ mod tests {
                 let mut v = View::default();
                 v.st = crate::sim::Status { rpm: 7900.0, run: true, gear: 4, kmh: 199.0, map: 2.39, oil: 92.0, thr: 1.0, kw: 535.0, net: 1000.0, ..v.st };
                 let voice = Some(VoiceView { state: State::Speaking, heard: "sport plus and launch control".into(), said: "Sport plus. Launch control ready.".into(), note: "downloading Llama 3.2 3B model 41% of 2.3 GB".into(), ..Default::default() });
-                let s = Settings { car, auto: false, tc: true, demo: false, mic: 1, place: 0, bass: 2, volume: 100, recording: Some(12), clutch: 0.0, note: String::new(), keys: [true, false, false, false, false, true], mode: 2, task: "cruise 80 km/h".into(), voice, typing: None };
+                let s = Settings { car, auto: false, tc: true, demo: false, mic: 1, place: 0, bass: 2, volume: 100, recording: Some(12), clutch: 0.0, note: String::new(), keys: [true, false, false, false, false, true], mode: 2, task: "cruise 80 km/h".into(), voice, typing: None, best: Some(3.42) };
                 let mut screen = Screen::new();
                 screen.draw(c, r, &v, &s, true);
                 let t = screen.text();
@@ -397,6 +400,7 @@ mod tests {
                 assert_eq!(t.contains("Q quit"), c >= 80, "help is cut off at {c} columns:\n{t}");
                 assert_eq!(t.contains("→  car"), c >= 80, "keycaps are cut off at {c} columns:\n{t}");
                 assert_eq!(t.contains("SPEAKING"), c >= 80, "voice line is missing at {c} columns:\n{t}");
+                assert_eq!(t.contains("best 0-100 3.4 s"), c >= 80, "best time is missing at {c} columns:\n{t}");
                 if car == 11 && c == 80 { println!("{t}"); }
             }
         }

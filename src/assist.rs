@@ -8,6 +8,7 @@ use crate::sim::{Cmd, Status, MODES};
 use crate::ui::MICS;
 use crate::voice::brain::{self, Act, Parsed, Query};
 use crate::voice::{Event as VoiceEvent, State};
+use crate::profile::Lap;
 use crate::App;
 use std::time::{Duration, Instant};
 
@@ -67,7 +68,22 @@ impl App {
         brain::Live {
             car: self.s.car, run: st.run, mode: MODES[self.s.mode].name, auto: self.s.auto, tc: self.s.tc, gear: st.gear,
             kmh: st.kmh, rpm: st.rpm, oil: st.oil, kw: st.kw, task: self.task.as_ref().map(|t| t.label()).unwrap_or_default(),
+            memory: self.memory_line(),
         }
+    }
+
+    /// What the car remembers, for the language model.
+    fn memory_line(&self) -> String {
+        let p = &self.profile;
+        let mut m = vec![];
+        if let Some(n) = &p.name { m.push(format!("the driver is called {n}")); }
+        if let Some(f) = p.favourite { m.push(format!("their favourite car is the {}", CARS[f].car)); }
+        let r = &p.cars[self.s.car];
+        if let Some(t) = r.best100 { m.push(format!("their best 0-100 km/h in this car is {t:.1} s")); }
+        if let Some((i, t)) = p.quickest() { m.push(format!("their quickest 0-100 overall is {t:.1} s in the {}", CARS[i].car)); }
+        let km: f64 = p.cars.iter().map(|r| r.km).sum();
+        if km >= 1.0 { m.push(format!("they have driven {km:.0} km with you")); }
+        m.join("; ")
     }
 
     fn set_task(&mut self, t: Task) {
@@ -276,7 +292,83 @@ impl App {
                 format!("{} bass.", BASS[self.s.bass])
             }
             Act::Ask(q) => self.answer(q, &st),
-            Act::Help => "Try: sport mode, start the engine, rev to six thousand, cruise at eighty, launch control, switch to the McLaren. Or just ask me something.".into(),
+            Act::SetName(n) => {
+                let again = self.profile.name.as_deref() == Some(n.as_str());
+                self.profile.name = Some(n.clone());
+                if again { format!("I know, {n}. I never forget a driver.") } else { self.pick(&[&format!("Nice to meet you, {n}. I'll remember that."), &format!("{n}. Got it. Welcome aboard.")]) }
+            }
+            Act::Name => match &self.profile.name {
+                Some(n) => format!("You're {n}, of course."),
+                None => "You haven't told me yet. Say, my name is, and then your name.".into(),
+            },
+            Act::ForgetName => {
+                self.profile.name = None;
+                "Done. You're a mystery to me again.".into()
+            }
+            Act::SetFavourite(c) => {
+                let i = c.unwrap_or(self.s.car);
+                self.profile.favourite = Some(i);
+                format!("The {} is your favourite. Say, my favourite, and I'll bring it out.", CARS[i].car)
+            }
+            Act::Favourite => match self.profile.favourite {
+                Some(i) => format!("The {}.", CARS[i].car),
+                None => "You haven't picked one. Say, this is my favourite, in the car you love.".into(),
+            },
+            Act::GoFavourite => match self.profile.favourite {
+                Some(i) if i == self.s.car => format!("You're already in it. The {}.", CARS[i].car),
+                Some(i) => self.act(Act::Car(i)),
+                None => "You haven't picked a favourite yet. Say, this is my favourite, in the car you love.".into(),
+            },
+            Act::Times(cars) => {
+                let cars = if cars.is_empty() { vec![self.s.car] } else { cars };
+                let lines: Vec<String> = cars.iter().map(|&i| {
+                    let r = &self.profile.cars[i];
+                    match (r.best100, r.best200) {
+                        (Some(a), Some(b)) => format!("In the {}: nought to 100 in {a:.1} seconds, and 200 in {b:.1}.", CARS[i].car),
+                        (Some(a), None) => format!("In the {}: nought to 100 in {a:.1} seconds.", CARS[i].car),
+                        _ => format!("No time in the {} yet.", CARS[i].car),
+                    }
+                }).collect();
+                let mut out = lines.join(" ");
+                if cars.len() == 1 && self.profile.cars[cars[0]].best100.is_none() { out += " Say launch control to set one."; }
+                out
+            }
+            Act::Leaderboard => {
+                let mut list: Vec<(usize, f64)> = self.profile.cars.iter().enumerate().filter_map(|(i, r)| r.best100.map(|t| (i, t))).collect();
+                list.sort_by(|a, b| a.1.total_cmp(&b.1));
+                match list.len() {
+                    0 => "No times yet. Say launch control, or take me to a hundred, to set one.".into(),
+                    n => {
+                        let top: Vec<String> = list.iter().take(3).map(|(i, t)| format!("the {} in {t:.1}", CARS[*i].car)).collect();
+                        format!("Your quickest to 100: {}.{}", join_and(&top.iter().map(|s| s.as_str()).collect::<Vec<_>>()), if n > 3 { format!(" {n} cars timed in all.") } else { String::new() })
+                    }
+                }
+            }
+            Act::TopSpeed(cars) => {
+                let cars = if cars.is_empty() { vec![self.s.car] } else { cars };
+                let lines: Vec<String> = cars.iter().map(|&i| {
+                    let t = self.profile.cars[i].top;
+                    if t < 1.0 { format!("You haven't driven the {} yet.", CARS[i].car) } else { format!("{:.0} km/h in the {}.", t, CARS[i].car) }
+                }).collect();
+                lines.join(" ")
+            }
+            Act::Distance => {
+                let all: f64 = self.profile.cars.iter().map(|r| r.km).sum();
+                let here = self.profile.cars[self.s.car].km;
+                if all < 0.1 { "We haven't gone anywhere yet. Shall we?".into() }
+                else { format!("{} in total, {} of it in the {}.", km_words(all), km_words(here), e.car) }
+            }
+            Act::ResetTimes => {
+                if self.reset_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+                    self.reset_asked = None;
+                    for r in &mut self.profile.cars { r.best100 = None; r.best200 = None; r.top = 0.0; r.runs = 0; }
+                    "All times wiped. A clean sheet.".into()
+                } else {
+                    self.reset_asked = Some(Instant::now());
+                    "That wipes every time for every car. Say reset my times again to confirm.".into()
+                }
+            }
+            Act::Help => "Try: sport mode, start the engine, cruise at eighty, launch control, switch to the McLaren, what's my best time, or tell me your name. Or just ask me something.".into(),
             Act::Hello => self.pick(&["Hello! Ready when you are.", "Hi there. Where are we going?", "Hello. Shall we make some noise?"]),
             Act::Thanks => self.pick(&["Any time.", "My pleasure.", "Always."]),
             Act::Sleep => {
@@ -360,7 +452,7 @@ impl App {
                 gas = 1.0;
                 if st.kmh >= *kmh {
                     let secs = t0.elapsed().as_secs_f64();
-                    done = Some(if *from_rest { format!("Nought to {:.0} in {:.1} seconds.", kmh, secs) } else { format!("That's {kmh:.0}.") });
+                    done = Some(if *from_rest && (*kmh == 100.0 || *kmh == 200.0) { String::new() } else if *from_rest { format!("Nought to {:.0} in {:.1} seconds.", kmh, secs) } else { format!("That's {kmh:.0}.") });
                 } else if t0.elapsed() > Duration::from_secs(60) {
                     done = Some(format!("I can't get to {kmh:.0} in this one. Top speed reached."));
                 }
@@ -374,7 +466,8 @@ impl App {
                 Some(t0) => {
                     gas = 1.0;
                     if st.kmh >= 100.0 {
-                        done = Some(format!("Nought to a hundred in {:.1} seconds.", t0.elapsed().as_secs_f64()));
+                        let _ = t0;
+                        done = Some(String::new());
                     } else if t0.elapsed() > Duration::from_secs(25) {
                         done = Some(String::new());
                     }
@@ -391,6 +484,68 @@ impl App {
             self.end_task();
             self.speak(&say);
         }
+    }
+
+    /// Times runs and keeps the profile, once a frame. Runs the car was asked to time are always
+    /// read out; others only when they beat your best.
+    pub fn track(&mut self, st: &Status) {
+        let dt = self.last_track.elapsed().as_secs_f64().min(0.2);
+        self.last_track = Instant::now();
+        let asked = matches!(self.task, Some(Task::Launch { go: Some(_), .. }) | Some(Task::SpeedTo { from_rest: true, .. }));
+        if let Some(lap) = self.watch.tick(&mut self.profile, self.s.car, st.kmh, st.brake, self.s.demo, dt) {
+            // Compared as spoken, to a tenth: 5.88 after 5.91 is "your best", not "0.0 quicker".
+            let best = lap.previous.is_none_or(|p| tenths(lap.secs) < tenths(p));
+            if asked || best {
+                let say = self.lap_words(&lap);
+                self.speak(&say);
+            }
+        }
+        self.s.best = self.profile.cars[self.s.car].best100;
+        self.persist(false);
+    }
+
+    fn lap_words(&mut self, l: &Lap) -> String {
+        let e = &CARS[l.car];
+        let head = format!("Nought to {} in {:.1} seconds.", l.to, l.secs);
+        let name = self.profile.name.clone();
+        match l.previous {
+            None => format!("{head} Your first time in the {}.", e.car),
+            Some(p) if tenths(l.secs) < tenths(p) => {
+                let cheer = match &name { Some(n) if self.turn % 2 == 0 => format!(" Well driven, {n}."), _ => String::new() };
+                self.turn += 1;
+                format!("{head} A new personal best, {:.1} quicker!{cheer}", p - l.secs)
+            }
+            Some(p) if tenths(l.secs) == tenths(p) => format!("{head} That matches your best."),
+            Some(p) => format!("{head} Your best is {p:.1}."),
+        }
+    }
+
+    /// Saves the profile when something in it changed, at most every few seconds unless `now`.
+    pub fn persist(&mut self, now: bool) {
+        if !self.save_profile { return; }
+        if !now && self.saved_at.elapsed() < Duration::from_secs(3) { return; }
+        self.saved_at = Instant::now();
+        let s = &self.s;
+        self.profile.saved = crate::profile::Saved { car: s.car, mode: s.mode, volume: s.volume, auto: s.auto, tc: s.tc, mic: s.mic, place: s.place, bass: s.bass };
+        let text = self.profile.to_json().to_string();
+        if text != self.saved_text {
+            if self.profile.save().is_ok() { self.saved_text = text; }
+        }
+    }
+
+    /// Says hello once the voice is up: by name when it knows you.
+    fn greet(&mut self) {
+        let car = CARS[self.s.car].car;
+        let say = match self.profile.name.clone() {
+            Some(n) => {
+                let best = self.profile.cars[self.s.car].best100.map(|t| format!(" Your best in her is {t:.1} seconds.")).unwrap_or_default();
+                format!("{} The {car} is ready.{best}", self.pick(&[&format!("Welcome back, {n}."), &format!("Hello again, {n}."), &format!("Good to see you, {n}.")]))
+            }
+            None if !self.profile.met => "Hello, I'm your BMW. Say Hey BMW, or press Tab, and talk to me. You could start by telling me your name.".into(),
+            None => format!("Hello again. The {car} is ready."),
+        };
+        self.profile.met = true;
+        self.speak(&say);
     }
 
     pub fn speak(&mut self, text: &str) {
@@ -438,6 +593,10 @@ impl App {
         v.speaking.store(self.audio.speaking.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
         let events = v.events();
         let view = v.view();
+        if !self.greeted && view.state != State::Starting {
+            self.greeted = true;
+            self.greet();
+        }
         for ev in events {
             match ev {
                 VoiceEvent::Woke => {
@@ -492,3 +651,9 @@ fn join_with(names: &[&str], word: &str) -> String {
 }
 fn join_or(names: &[&str]) -> String { join_with(names, "or") }
 fn join_and(names: &[&str]) -> String { join_with(names, "and") }
+
+fn tenths(s: f64) -> i64 { (s * 10.0).round() as i64 }
+
+fn km_words(km: f64) -> String {
+    if km < 1.0 { format!("{:.0} metres", km * 1000.0) } else if km < 10.0 { format!("{km:.1} kilometres") } else { format!("{km:.0} kilometres") }
+}

@@ -359,7 +359,7 @@ fn manager(
                 Internal::Whisper(Err(e)) => { whisper_starting = false; set(&view, |v| v.note = e) }
                 Internal::Llama(Ok(s)) => {
                     // Read the long system prompt once now, so the first question is quick.
-                    let warm = serde_json::json!({ "prompt": brain::prompt(&[], &brain::Live { car: 0, run: false, mode: "Comfort", auto: false, tc: true, gear: 0, kmh: 0.0, rpm: 0.0, oil: 20.0, kw: 0.0, task: String::new() }, "hello"), "n_predict": 1, "cache_prompt": true });
+                    let warm = serde_json::json!({ "prompt": brain::prompt(&[], &brain::Live { car: 0, run: false, mode: "Comfort", auto: false, tc: true, gear: 0, kmh: 0.0, rpm: 0.0, oil: 20.0, kw: 0.0, task: String::new(), memory: String::new() }, "hello"), "n_predict": 1, "cache_prompt": true });
                     let _ = engines::complete(s.port, &warm, &AtomicBool::new(false), |_| {});
                     if let Ok(mut l) = llama.lock() { *l = Some(s.port); }
                     _llama_server = Some(s);
@@ -573,7 +573,7 @@ pub fn check() -> Result<(), String> {
     let t = Instant::now();
     let l = engines::start_llama()?;
     println!("Llama started in {:.1} s", t.elapsed().as_secs_f64());
-    let live = brain::Live { car: 1, run: true, mode: "Sport", auto: true, tc: true, gear: 3, kmh: 87.0, rpm: 5200.0, oil: 88.0, kw: 120.0, task: String::new() };
+    let live = brain::Live { car: 1, run: true, mode: "Sport", auto: true, tc: true, gear: 3, kmh: 87.0, rpm: 5200.0, oil: 88.0, kw: 120.0, task: String::new(), memory: String::new() };
     for q in ["Why does your engine sound so special?", "I want something with twelve cylinders", "Which of your cars would win a drag race?", "Put it in sport plus and give me the Williams"] {
         let t = Instant::now();
         let req = serde_json::json!({

@@ -40,6 +40,20 @@ pub enum Act {
     Place(Option<usize>),
     Bass(Option<usize>),
     Ask(Query),
+    /// Memory: who you are, your favourite, your times.
+    SetName(String),
+    Name,
+    ForgetName,
+    /// Make a car your favourite: this one, or the one named.
+    SetFavourite(Option<usize>),
+    Favourite,
+    GoFavourite,
+    /// Your times in these cars; empty means the car you are in.
+    Times(Vec<usize>),
+    Leaderboard,
+    TopSpeed(Vec<usize>),
+    Distance,
+    ResetTimes,
     Help,
     Hello,
     Thanks,
@@ -108,7 +122,7 @@ pub fn normalize(text: &str) -> String {
             _ => t.push(' '),
         }
     }
-    let toks: Vec<String> = t.split_whitespace().map(String::from).collect();
+    let toks: Vec<String> = t.split_whitespace().map(|w| match w { "favorite" => "favourite".into(), "favorites" => "favourites".into(), _ => w.to_string() }).collect();
     // Number words to digits.
     let mut out: Vec<String> = vec![];
     let mut i = 0;
@@ -226,6 +240,8 @@ fn clause(t: &str) -> Option<Act> {
     let kmh = n.filter(|v| (5.0..=400.0).contains(v));
     let w = |ws: &[&str]| any(t, ws);
     use Act::*;
+    // Memory comes first: "my name is" and "my best in the M5" mean nothing else.
+    if let Some(a) = memory(t) { return Some(a); }
     // Stopping things comes first: "stop the engine" is not "stop".
     if w(&["go to sleep", "stop listening", "thats all", "that is all", "goodbye", "bye", "never mind", "nevermind", "cancel that", "forget it", "dismissed"]) { return Some(Sleep); }
     if w(&["what can i say", "what can you do", "help", "commands", "what do you understand"]) { return Some(Help); }
@@ -319,6 +335,44 @@ fn clause(t: &str) -> Option<Act> {
     None
 }
 
+/// The cars a phrase names, for questions that can cover several ("my best in the M5").
+fn cars_in(t: &str) -> Vec<usize> {
+    match car_in(t) { Some(Act::Car(i)) => vec![i], Some(Act::WhichCar(v)) => v, _ => vec![] }
+}
+
+/// Names, favourites and times.
+fn memory(t: &str) -> Option<Act> {
+    use Act::*;
+    let w = |ws: &[&str]| any(t, ws);
+    let words: Vec<&str> = t.split_whitespace().collect();
+    // "my name is mark", "call me mark", "my names mark" (Whisper drops the apostrophe)
+    for lead in [["my", "name", "is"].as_slice(), &["call", "me"], &["my", "names"], &["the", "names"]] {
+        if let Some(k) = words.windows(lead.len()).position(|win| win == lead) {
+            let name: Vec<&str> = words[k + lead.len()..].iter().take_while(|w| !["and", "please", "then", "now", "ok", "okay"].contains(w)).take(2).copied().collect();
+            if !name.is_empty() && !["not", "what", "a", "the", "your"].contains(&name[0]) {
+                let nice: Vec<String> = name.iter().map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }).collect();
+                return Some(SetName(nice.join(" ")));
+            }
+        }
+    }
+    if w(&["whats my name", "what is my name", "who am i", "do you know my name", "do you remember me", "do you know me", "remember my name"]) { return Some(Name); }
+    if w(&["forget my name", "forget me", "forget who i am"]) { return Some(ForgetName); }
+    if w(&["reset my times", "clear my times", "delete my times", "reset my records", "clear my records", "delete my records", "reset records", "reset times", "wipe my times"]) { return Some(ResetTimes); }
+    if has(t, "favourite") {
+        if w(&["whats my favourite", "what is my favourite", "which is my favourite", "which car is my favourite", "do you know my favourite", "remember my favourite"]) { return Some(Favourite); }
+        if w(&["this is my favourite", "make this my favourite", "make it my favourite", "set as favourite", "save as favourite", "my new favourite", "is my favourite", "make the", "set the"]) {
+            return Some(SetFavourite(cars_in(t).first().copied()));
+        }
+        if let [i] = cars_in(t)[..] { if w(&["my favourite car is", "my favourite is"]) { return Some(SetFavourite(Some(i))); } }
+        return Some(GoFavourite);
+    }
+    if w(&["leaderboard", "read my times", "all my times", "my times", "my records", "best times", "quickest times", "fastest times", "personal bests"]) && cars_in(t).is_empty() { return Some(Leaderboard); }
+    if w(&["my best", "best time", "personal best", "my record", "pb", "my 0 to 100", "my time"]) { return Some(Times(cars_in(t))); }
+    if w(&["top speed", "fastest ive been", "fastest i have been", "my fastest", "highest speed"]) { return Some(TopSpeed(cars_in(t))); }
+    if w(&["how far", "distance", "kilometres have i", "kilometers have i", "odometer", "mileage", "miles have i"]) { return Some(Distance); }
+    None
+}
+
 const POLITE: [&str; 22] = [
     "please", "can you", "could you", "would you", "will you", "i want you to", "i want to", "id like to", "i would like to", "lets",
     "go ahead and", "now", "just", "ok", "okay", "right", "alright", "and", "then", "also", "quickly", "kindly",
@@ -334,6 +388,10 @@ fn strip_polite(t: &str) -> String {
 pub fn parse(text: &str) -> Parsed {
     let t = normalize(text);
     if t.is_empty() { return Parsed::Acts(vec![]); }
+    // "What's my best time?" is a question the car answers from memory, not the language model.
+    if t.split_whitespace().count() <= 12 && !t.starts_with("why") {
+        if let Some(a) = memory(&strip_polite(&t)) { return Parsed::Acts(vec![a]); }
+    }
     // "Why", "explain" and "compare" want an answer, not a gauge reading.
     let first = t.split_whitespace().next().unwrap_or("");
     let deep = ["why", "explain", "compare", "describe", "should", "whats", "difference", "is", "are", "do", "does", "would", "if", "when", "where", "who"].contains(&first)
@@ -393,7 +451,8 @@ pub fn phrases() -> Vec<String> {
         "louder", "quieter", "mute", "unmute", "max volume", "turn it up", "turn it down",
         "start recording", "stop recording", "change mic", "exhaust mic", "engine bay mic", "cabin mic",
         "garage", "tunnel", "open road", "more bass", "huge bass", "less bass",
-        "how fast am i going", "what gear am i in", "is the oil warm", "what are the revs", "how much power", "what car is this",
+        "how fast am i going", "what gear am i in", "whats my best time", "read my times", "what is my top speed", "how far have i driven",
+        "this is my favourite car", "take me to my favourite", "what is my favourite car", "what is my name", "reset my times", "is the oil warm", "what are the revs", "how much power", "what car is this",
         "tell me about this car", "tell me about the engine", "what mode am i in", "status report", "which cars do you have", "which car is fastest",
         "what can i say", "help", "thank you", "thanks", "hello", "how are you", "go to sleep", "never mind", "quit the app",
     ].iter().map(|s| s.to_string()).collect();
@@ -429,6 +488,8 @@ pub struct Live {
     pub oil: f64,
     pub kw: f64,
     pub task: String,
+    /// What the car remembers about the driver, as a sentence or two.
+    pub memory: String,
 }
 
 pub fn live_line(l: &Live) -> String {
@@ -439,7 +500,7 @@ pub fn live_line(l: &Live) -> String {
         if l.gear == 0 { "neutral".to_string() } else { format!("gear {}", l.gear) },
         l.kmh, (l.rpm / 50.0).round() * 50.0, l.oil, l.kw.max(0.0), if l.tc { "on" } else { "off" },
         if l.task.is_empty() { String::new() } else { format!("; busy with {}", l.task) },
-    )
+    ) + &if l.memory.is_empty() { String::new() } else { format!("\n[You remember: {}]", l.memory) }
 }
 
 /// One word for each car, used by the language model to pick one.
@@ -457,6 +518,7 @@ Rules for what you say:
 - One or two short spoken sentences, under 30 words. No lists, no emojis, no markdown.
 - Use the live data in [Now: ...]. Never invent readings.
 - Never say \"Hey BMW\". Never mention being an AI model.
+- Use what you remember about the driver, like their name and times, now and then, not every time.
 - This is a simulator, so playful driving talk is fine.
 
 The cars you can become (key = car, engine, character):
@@ -576,6 +638,25 @@ mod tests {
         assert_eq!(normalize("HAB&W, switch to the McLaren and Sport plus."), "switch to the mclaren and sport plus");
         assert_eq!(parse("HAB&W, switch to the McLaren and Sport plus."), Parsed::Acts(vec![Car(7), Mode(2)]));
         assert_eq!(parse("uh, sport mode and um, launch control"), Parsed::Acts(vec![Mode(1), Launch]));
+    }
+
+    #[test]
+    fn memory_phrases() {
+        assert_eq!(acts("my name is mark"), vec![SetName("Mark".into())]);
+        assert_eq!(acts("Hey BMW, call me Mark Muhwezi please"), vec![SetName("Mark Muhwezi".into())]);
+        assert_eq!(acts("what's my name?"), vec![Name]);
+        assert_eq!(acts("this is my favorite car"), vec![SetFavourite(None)]);
+        assert_eq!(acts("my favourite car is the McLaren"), vec![SetFavourite(Some(7))]);
+        assert_eq!(acts("take me to my favourite"), vec![GoFavourite]);
+        assert_eq!(acts("what's my favourite car?"), vec![Favourite]);
+        assert_eq!(acts("what's my best time"), vec![Times(vec![])]);
+        assert_eq!(acts("what's my best in the M5?"), vec![Times(vec![3, 6])]);
+        assert_eq!(acts("read my times"), vec![Leaderboard]);
+        assert_eq!(acts("what's my top speed in the Williams"), vec![TopSpeed(vec![11])]);
+        assert_eq!(acts("how far have I driven"), vec![Distance]);
+        assert_eq!(acts("reset my times"), vec![ResetTimes]);
+        // Not names.
+        assert_ne!(parse("my name is not important, start the engine"), Parsed::Acts(vec![SetName("Not".into())]));
     }
 
     #[test]

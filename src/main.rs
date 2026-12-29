@@ -1,5 +1,6 @@
 mod assist;
 mod audio;
+mod profile;
 mod cars;
 mod fx;
 mod sim;
@@ -47,24 +48,24 @@ fn find(name: &str) -> Result<usize, String> {
 
 fn start() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut car, mut volume, mut only_check, mut i) = (1, 80, false, 0);
+    let (mut car, mut volume, mut only_check, mut i) = (None, None, false, 0);
     let mut use_voice = std::env::var("BMW_VOICE").map_or(true, |v| v != "off" && v != "0");
     while i < args.len() {
         let next = args.get(i + 1).ok_or(format!("{} needs a value\n\n{HELP}", args[i]));
         match args[i].as_str() {
             "--car" => {
-                car = find(next?)?;
+                car = Some(find(next?)?);
                 i += 1;
             }
             "--volume" => {
-                volume = next?.parse::<i32>().map_err(|_| "Volume is a number from 0 to 100")?.clamp(0, 100);
+                volume = Some(next?.parse::<i32>().map_err(|_| "Volume is a number from 0 to 100")?.clamp(0, 100));
                 i += 1;
             }
             "--check" => only_check = true,
             "--no-voice" => use_voice = false,
             "--get-voice" => return voice::assets::fetch_now(),
             "--voice-check" => return voice::check(),
-            "--try" => return try_voice(car, &args[i + 1..]),
+            "--try" => return try_voice(car.unwrap_or(1), &args[i + 1..]),
             a @ ("--render" | "--render-raw") => {
                 let file = args.get(i + 2).ok_or("Give a file name, like drive.wav")?;
                 return render(find(next?)?, Path::new(file), a == "--render-raw");
@@ -77,7 +78,10 @@ fn start() -> Result<(), String> {
         }
         i += 1;
     }
-    if only_check { return check(car); }
+    if only_check { return check(car.unwrap_or(1)); }
+    // Start where you left off, unless told otherwise.
+    let profile = profile::Profile::load();
+    let car = car.unwrap_or(profile.saved.car);
     let audio = audio::open(car)?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -86,7 +90,7 @@ fn start() -> Result<(), String> {
     }));
     terminal::enable_raw_mode().map_err(|e| format!("This needs a real terminal window: {e}"))?;
     let done = execute!(stdout(), terminal::EnterAlternateScreen, cursor::Hide, terminal::SetTitle("BMW Engine Revs"))
-        .and_then(|_| App::new(audio, car, volume, use_voice.then(voice::start)).run());
+        .and_then(|_| App::new(audio, profile, Some(car), volume, use_voice.then(voice::start)).run());
     restore();
     done.map_err(|e| e.to_string())
 }
@@ -120,18 +124,32 @@ struct App {
     duck: f64,
     /// For `--try`: seconds of speech made, which is counted instead of played.
     silent: Option<f64>,
+    /// What the car remembers, and timing the current run.
+    profile: profile::Profile,
+    watch: profile::Stopwatch,
+    last_track: Instant,
+    save_profile: bool,
+    saved_at: Instant,
+    saved_text: String,
+    greeted: bool,
+    /// "Reset my times" asks twice.
+    reset_asked: Option<Instant>,
 }
 
 impl App {
-    fn new(audio: Audio, car: usize, volume: i32, voice: Option<voice::Voice>) -> Self {
+    fn new(audio: Audio, profile: profile::Profile, car: Option<usize>, volume: Option<i32>, voice: Option<voice::Voice>) -> Self {
+        let p = profile.saved.clone();
         let s = ui::Settings {
-            car, auto: false, tc: true, demo: false, mic: 0, place: 0, bass: 1, volume, recording: None, clutch: 0.0, note: String::new(), keys: [false; 6],
-            mode: 0, task: String::new(), voice: None, typing: None,
+            car: car.unwrap_or(p.car), auto: p.auto, tc: p.tc, demo: false, mic: p.mic, place: p.place, bass: p.bass, volume: volume.unwrap_or(p.volume),
+            recording: None, clutch: 0.0, note: String::new(), keys: [false; 6],
+            mode: p.mode, task: String::new(), voice: None, typing: None, best: None,
         };
         let mut app = App {
             audio, s, held: HashSet::new(), hold: 0.0, refused: 0, note_until: Instant::now(), rec_from: Instant::now(),
             tapped: [Instant::now() - Duration::from_secs(1); 6], quit: false,
             vbrake: 0.0, vclutch: 0.0, task: None, voice, which: None, turn: 0, duck: 1.0, silent: None,
+            profile, watch: Default::default(), last_track: Instant::now(), save_profile: true, saved_at: Instant::now(), saved_text: String::new(),
+            greeted: false, reset_asked: None,
         };
         app.send_all();
         app
@@ -354,6 +372,7 @@ impl App {
             if self.audio.lost.load(Ordering::Relaxed) { self.reopen(); }
             self.voice_tick();
             let st = self.audio.view.lock().map(|v| v.st).unwrap_or_default();
+            self.track(&st);
             self.task_tick(&st);
             if Instant::now() > self.note_until { self.s.note.clear(); }
             if self.s.recording.is_some() {
@@ -370,6 +389,7 @@ impl App {
             screen.flush(&mut out)?;
         }
         if self.s.recording.is_some() { self.record(); }
+        self.persist(true);
         Ok(())
     }
 
@@ -396,8 +416,11 @@ impl App {
 /// and prints what it did and said.
 fn try_voice(car: usize, lines: &[String]) -> Result<(), String> {
     let audio = audio::open(car)?;
-    let mut app = App::new(audio, car, 0, Some(voice::start()));
+    // A fresh profile that is never saved, so trying things leaves your own times alone.
+    let mut app = App::new(audio, profile::Profile::default(), Some(car), Some(0), Some(voice::start()));
     app.silent = Some(0.0);
+    app.save_profile = false;
+    app.greeted = true;
     let t = Instant::now();
     print!("Waiting for the language model...");
     while t.elapsed() < Duration::from_secs(300) {
@@ -416,6 +439,7 @@ fn try_voice(car: usize, lines: &[String]) -> Result<(), String> {
         while t.elapsed() < Duration::from_secs(40) {
             app.voice_tick();
             let st = app.audio.view.lock().map(|v| v.st).unwrap_or_default();
+            app.track(&st);
             app.task_tick(&st);
             let busy = app.task.is_some() || app.s.voice.as_ref().is_some_and(|v| matches!(v.state, voice::State::Thinking | voice::State::Speaking));
             if busy { quiet_since = Instant::now(); }

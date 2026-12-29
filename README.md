@@ -18,6 +18,10 @@ The car has a voice assistant that runs entirely on your PC, with no account, AP
   "tell me about this engine", "which car is fastest?".
 - **Anything else** goes to a local language model, which answers in a British voice and can act too:
   "I fancy something with twelve cylinders".
+- **It remembers you:** "my name is Mark", "this is my favourite car", "take me to my favourite".
+- **It times every run** from standstill, by keys or by voice: nought to 100 and 200, top speed and distance
+  per car. New personal bests are announced. Ask "what's my best in the M5?", "read my times", "how far have
+  I driven?", or "reset my times" (said twice).
 - After it answers, you have a few seconds to reply without saying "Hey BMW" again. "Go to sleep" ends that.
 - The engine sound drops while you speak and while the car talks.
 
@@ -51,6 +55,10 @@ cargo run --release -- --try "sport plus" "how fast am I going?"   talk to it wi
 ```
 
 Set `BMW_VOICE_DIR` to keep the models somewhere else. Delete the folder to remove them.
+
+Your name, favourite car, settings and times are kept in `%LOCALAPPDATA%\bmw-revs\profile.json`
+(`BMW_PROFILE` to move it). The app starts with the car and settings you last used; `--car` and `--volume`
+override them for that run. Runs with auto-drive, or where you brake on the way, are not timed.
 
 The voice needs Windows 10 or 11 for now, with a microphone for speaking (typing works without one).
 Headphones help: the microphone then hears you, not the engine.
